@@ -165,13 +165,35 @@ jobs:
           $content = $content.Replace('${LUAJIT_ARCHIVE_SHA512}', $hash)
           Set-Content $file $content
 
+      - name: Fix Visual Studio generator
+        shell: pwsh
+        run: |
+          $file = "C:/ot-vcpkg/scripts/cmake/vcpkg_configure_cmake.cmake"
+          $content = Get-Content $file -Raw
+
+          if (-not $content.Contains("Visual Studio 16 2019")) {
+            throw "Visual Studio 2019 generator not found in configuration script"
+          }
+
+          $content = $content.Replace(
+            "Visual Studio 16 2019",
+            "Visual Studio 17 2022"
+          )
+
+          Set-Content $file $content
+
+          Write-Host "Visual Studio generator updated to 2022"
+
+          cmake --version
+          MSBuild -version
+
       - name: Restore dependency cache
         uses: actions/cache/restore@v4
         with:
           path: |
             ~/AppData/Local/vcpkg/archives
             C:/ot-vcpkg/downloads
-          key: otcv8-win32-${{ github.run_id }}
+          key: otcv8-win32-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             otcv8-win32-
 
@@ -207,16 +229,26 @@ jobs:
         if: failure()
         shell: pwsh
         run: |
-          $path = "C:/ot-vcpkg/buildtrees/openal-soft"
+          $packages = @(
+            "openal-soft",
+            "openssl",
+            "physfs",
+            "luajit"
+          )
 
-          if (Test-Path $path) {
-            Get-ChildItem $path -Filter "*.log" -Recurse -File |
-              ForEach-Object {
-                Write-Host "========== $($_.FullName) =========="
-                Get-Content $_.FullName -Tail 200
-              }
-          } else {
-            Write-Host "OpenAL build directory not found."
+          foreach ($package in $packages) {
+            $path = "C:/ot-vcpkg/buildtrees/$package"
+
+            if (Test-Path $path) {
+              Get-ChildItem $path -Filter "*.log" -Recurse -File |
+                Where-Object {
+                  $_.Name -match "config|err|install|stdout"
+                } |
+                ForEach-Object {
+                  Write-Host "========== $($_.FullName) =========="
+                  Get-Content $_.FullName -Tail 200
+                }
+            }
           }
 
       - name: Save dependency cache
@@ -226,7 +258,7 @@ jobs:
           path: |
             ~/AppData/Local/vcpkg/archives
             C:/ot-vcpkg/downloads
-          key: otcv8-win32-${{ github.run_id }}
+          key: otcv8-win32-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Integrate vcpkg
         shell: pwsh

@@ -36,7 +36,7 @@ jobs:
         "https://github.com/ip7z/7zip/releases/download/21.07/7z2107-extra.7z"
       ) | Set-Content $_.FullName
     }
-  }
+  } 
 
       - name: Install dependencies
         shell: pwsh

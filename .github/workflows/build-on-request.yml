@@ -42,6 +42,52 @@ jobs:
               }
             }
 
+      - name: Setup MSYS2 pkg-config
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW32
+          update: true
+          install: mingw-w64-i686-pkgconf
+          location: C:/ot-msys2
+
+      - name: Configure pkg-config
+        shell: pwsh
+        run: |
+          $pkg = Get-ChildItem C:/ot-msys2 -Recurse -Filter pkg-config.exe |
+            Where-Object { $_.FullName -match 'mingw32' } |
+            Select-Object -First 1
+
+          if (-not $pkg) {
+            throw "MSYS2 pkg-config.exe not found"
+          }
+
+          $pkg.FullName
+          $pkg.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+          $file = "C:/ot-vcpkg/scripts/cmake/vcpkg_find_acquire_program.cmake"
+          $content = Get-Content $file -Raw
+
+          $pattern = '(?im)^(\s*)(if|elseif)\s*\(\s*program\s+STREQUAL\s+"?PKGCONFIG"?\s*\)'
+
+          if ($content -notmatch $pattern) {
+            throw "Could not locate PKGCONFIG branch"
+          }
+
+          $replacement = '$1$2(program STREQUAL "PKGCONFIG")' +
+            "`n    set(PKGCONFIG `"$($pkg.FullName.Replace('\','/'))`" PARENT_SCOPE)" +
+            "`n    return()"
+
+          $content = [regex]::Replace($content, $pattern, $replacement)
+          Set-Content $file $content
+
+      - name: Restore dependency cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/AppData/Local/vcpkg/archives
+            C:/ot-vcpkg/downloads
+          key: otcv8-vcpkg-20220328-win32-${{ runner.os }}-v3
+
       - name: Install dependencies
         shell: pwsh
         run: |

@@ -53,8 +53,24 @@
 
 #include <framework/luaengine/luainterface.h>
 
+void tacticalSetEnabled(bool);
+bool tacticalIsEnabled();
+void tacticalSetBypass(bool);
+void tacticalAddWhitelist(int);
+void tacticalRemoveWhitelist(int);
+void tacticalClearWhitelist();
+void tacticalLevitate();
+
 void Client::registerLuaFunctions()
 {
+    g_lua.registerSingletonClass("g_tacticalView");
+    g_lua.bindSingletonFunction("g_tacticalView", "setEnabled", &tacticalSetEnabled);
+    g_lua.bindSingletonFunction("g_tacticalView", "isEnabled", &tacticalIsEnabled);
+    g_lua.bindSingletonFunction("g_tacticalView", "setBypass", &tacticalSetBypass);
+    g_lua.bindSingletonFunction("g_tacticalView", "addWhitelist", &tacticalAddWhitelist);
+    g_lua.bindSingletonFunction("g_tacticalView", "removeWhitelist", &tacticalRemoveWhitelist);
+    g_lua.bindSingletonFunction("g_tacticalView", "clearWhitelist", &tacticalClearWhitelist);
+    g_lua.bindSingletonFunction("g_tacticalView", "levitate", &tacticalLevitate);
     g_lua.registerSingletonClass("g_things");
     g_lua.bindSingletonFunction("g_things", "loadDat", &ThingTypeManager::loadDat, &g_things);
 #ifdef WITH_ENCRYPTION

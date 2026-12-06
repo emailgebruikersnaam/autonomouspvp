@@ -107,7 +107,11 @@ void MapView::drawTileWidget(const Rect& rect, const Rect& srcRect)
     }
 }
 
+bool tacticalIsActive();
+void tacticalBeginFrame();
+
 void MapView::drawMapBackground(const Rect& rect, const TilePtr& crosshairTile) {
+    tacticalBeginFrame();
     Position cameraPosition = getCameraPosition();
     if (m_mustUpdateVisibleTilesCache) {
         updateVisibleTilesCache();

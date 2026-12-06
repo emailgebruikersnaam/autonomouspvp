@@ -34,6 +34,132 @@
 #include <framework/util/extras.h>
 #include <framework/core/adaptiverenderer.h>
 
+
+#include <unordered_map>
+#include <unordered_set>
+
+namespace {
+bool tacticalEnabled = false, tacticalBypass = false;
+Position tacticalCenter;
+std::unordered_set<int> tacticalWhitelist;
+std::unordered_set<int> tacticalTransitions = {
+166,167,293,294,369,370,385,394,411,412,413,414,428,432,433,434,437,438,469,476,482,483,484,485,566,567,594,595,600,601,604,605,607,609,610,615,855,856,859,868,874,877,1066,1067,1080,1156,1947,1950,1952,1954,1956,1958,1960,1962,1964,1966,1969,1971,1973,1975,1977,1978,2192,2194,2196,2198,4823,4824,4825,4826,5033,5035,5037,5039,5081,5257,5258,5259,5544,5691,5731,5763,6127,6128,6129,6130,6172,6173,6754,6755,6756,6909,6911,6913,6915,6917,6918,6919,6920,6921,6922,6923,6924,7053,7181,7182,7476,7477,7478,7479,7515,7516,7517,7518,7520,7521,7522,7542,7544,7546,7548,7729,7730,7731,7732,7733,7734,7735,7736,7755,7767,7768,7881,7887,7888,8144,8657,8658,8690,8709,8830,8831,8932,10206,516,602,603,612,613,628,775,878,1756,1757,1758,1761,1762,1763,1948,1949,1951,1953,1955,1957,1959,1961,1963,1965,1967,1968,1970,1972,1974,1976,2191,2193,2195,2197,5022,5023,5756,6910,6912,6914,6916,7543,7545,7547,7549,7771,8193};
+std::unordered_set<Position, PositionHasher> tacticalWalls;
+struct TacticalInfo {
+    TilePtr tile;
+    ItemPtr ground;
+    bool solid=false, blocked=false, removable=false, temporary=false, transition=false, custom=false, unknown=false;
+};
+std::unordered_map<Position,TacticalInfo,PositionHasher> tacticalInspection;
+const int dx[] = {0,1,0,-1}, dy[] = {-1,0,1,0};
+bool transition(int id) { return tacticalTransitions.count(id)!=0; }
+bool custom(int id) { return tacticalWhitelist.count(id)!=0; }
+TacticalInfo inspectTactical(const Position& p) {
+    auto found=tacticalInspection.find(p);
+    if(found!=tacticalInspection.end()) return found->second;
+    TacticalInfo d;
+    if(p.isValid()) d.tile=g_map.getTile(p);
+    if(d.tile) {
+        d.ground=d.tile->getGround();
+        for(const auto& i:d.tile->getItems()) {
+            int id=i->getId();
+            d.transition |= transition(id); d.custom |= custom(id);
+            d.temporary |= id==2128 || id==2130;
+            if(!g_things.isValidDatId(id,ThingCategoryItem)) { d.unknown=true; continue; }
+            bool w=i->isNotWalkable(), m=i->isNotMoveable();
+            d.solid |= w&&m; d.blocked |= w; d.removable |= w&&!m&&i!=d.ground;
+        }
+    }
+    tacticalInspection.emplace(p,d);
+    return d;
+}
+bool clearTactical(const Position& p) { if(!p.isValid()) return false; auto d=inspectTactical(p); return !d.ground&&!d.solid&&!d.unknown; }
+bool validTactical(const Position& p,bool dest) { if(!p.isValid()) return false; auto d=inspectTactical(p); return d.ground&&!d.solid&&!d.unknown&&(!dest||!d.transition); }
+bool upTactical(const Position& p) {
+    if(p.z==0||p.z==8) return false;
+    auto d=inspectTactical(p);
+    if(!d.solid||d.unknown||!validTactical(p.translated(0,0,-1),true)) return false;
+    for(int k=0;k<4;++k) { auto s=p.translated(dx[k],dy[k]); if(validTactical(s,false)&&clearTactical(s.translated(0,0,-1))) return true; }
+    return false;
+}
+bool downTactical(const Position& p) {
+    if(p.z==7||p.z>=15||!clearTactical(p)||!validTactical(p.translated(0,0,1),true)) return false;
+    for(int k=0;k<4;++k) if(validTactical(p.translated(dx[k],dy[k]),false)) return true;
+    return false;
+}
+struct TacticalDraw { bool visible=false, normalize=false, all=false, lower=false, revealTransition=false,revealCustom=false,down=false; ItemPtr ground, blocker; };
+std::unordered_map<Position,TacticalDraw,PositionHasher> tacticalDraws;
+TacticalDraw tacticalDecision(Tile* tile) {
+    const auto p=tile->getPosition();
+    auto f=tacticalDraws.find(p); if(f!=tacticalDraws.end()) return f->second;
+    TacticalDraw r; auto d=inspectTactical(p); r.ground=d.ground;
+    if(p.z==tacticalCenter.z) {
+        r.all=upTactical(p);
+        if(r.all) tacticalWalls.insert(p);
+        bool creature=tile->hasCreature();
+        r.visible=d.transition||r.all||(!tile->hasFlag(TILESTATE_PROTECTIONZONE)&&(d.temporary||creature||(d.ground&&((d.removable&&!d.solid)||(d.unknown?tile->isWalkable():!d.blocked&&!tile->hasBlockingCreature())))));
+        if(r.visible&&!r.all&&creature&&std::abs(int(p.x)-int(tacticalCenter.x))<=1&&std::abs(int(p.y)-int(tacticalCenter.y))<=1) {
+            bool other=false; for(const auto& c:tile->getCreatures()) if(!c->isLocalPlayer()) other=true;
+            if(other) { auto items=tile->getItems(); for(auto it=items.rbegin();it!=items.rend();++it) { auto i=*it; if(i->isGround()||i->isGroundBorder()||i->isOnBottom()||i->isOnTop()) continue; if(!i->isNotMoveable()) r.blocker=i; break; } }
+        }
+        r.normalize=r.visible&&!r.all&&d.ground&&!transition(d.ground->getId())&&!custom(d.ground->getId())&&!d.ground->isNotWalkable()&&!d.ground->isNotPathable()&&(creature||d.temporary||d.removable||!d.blocked);
+    } else {
+        r.lower=true;
+        if(p.z==tacticalCenter.z+1) {
+            r.all=tacticalWalls.count(p)!=0;
+            auto above=p.translated(0,0,-1);
+            r.down=downTactical(above);
+            bool opening=!inspectTactical(above).ground||!inspectTactical(above.translated(1,1)).ground;
+            r.revealTransition=d.transition&&opening; r.revealCustom=d.custom&&opening;
+        }
+    }
+    tacticalDraws.emplace(p,r); return r;
+}
+}
+bool tacticalIsEnabled() { return tacticalEnabled; }
+bool tacticalIsActive() { return tacticalEnabled&&!tacticalBypass&&g_game.getLocalPlayer()!=nullptr; }
+void tacticalSetEnabled(bool v) { tacticalEnabled=v; }
+void tacticalSetBypass(bool v) { tacticalBypass=v; }
+void tacticalAddWhitelist(int id) { tacticalWhitelist.insert(id); }
+void tacticalRemoveWhitelist(int id) { tacticalWhitelist.erase(id); }
+void tacticalClearWhitelist() { tacticalWhitelist.clear(); }
+void tacticalBeginFrame() {
+    tacticalInspection.clear(); tacticalDraws.clear();
+    auto player=g_game.getLocalPlayer();
+    if(player) tacticalCenter=player->getPosition();
+    else { tacticalWalls.clear(); tacticalBypass=false; }
+}
+bool tacticalShow(Tile* tile,const ThingPtr& thing) {
+    if(!tacticalIsActive()||!thing->isItem()) return true;
+    auto r=tacticalDecision(tile); int id=thing->getId();
+    bool ground=thing->isGround();
+    if(r.lower) return r.all||(ground&&(r.down||r.revealTransition))||(r.revealTransition&&transition(id))||(r.revealCustom&&custom(id));
+    return custom(id)||(r.visible&&(r.all||ground||transition(id)||id==2981||id==2128||id==2130||(r.blocker&&r.blocker.get()==thing.get())||!g_things.isValidDatId(id,ThingCategoryItem)||thing->isNotWalkable()||thing->isNotPathable()));
+}
+void tacticalDrawThing(Tile* tile,const ThingPtr& thing,const Point& dest,LightView* lightView) {
+    if(tacticalIsActive()&&thing->isGround()&&tacticalDecision(tile).normalize&&g_things.isValidDatId(429,ThingCategoryItem)) {
+        g_things.rawGetThingType(429,ThingCategoryItem)->draw(dest,0,0,0,0,0,Color::white,lightView);
+    } else thing->draw(dest,true,lightView);
+}
+void tacticalLevitate() {
+    if(!tacticalIsActive()) return;
+    auto player=g_game.getLocalPlayer(); auto p=player->getPosition();
+    tacticalInspection.clear();
+    int best=-1,score=-1; bool up=false;
+    for(int k=0;k<4;++k) {
+        auto front=p.translated(dx[k],dy[k]);
+        for(int mode=0;mode<2;++mode) {
+            bool ok=mode==0?(p.z!=0&&p.z!=8&&clearTactical(p.translated(0,0,-1))&&validTactical(front.translated(0,0,-1),true)):(p.z!=7&&p.z<15&&clearTactical(front)&&validTactical(front.translated(0,0,1),true));
+            int s=(int(player->getDirection())==k?100:0)+(mode==0?10:0);
+            if(ok&&s>score) {score=s;best=k;up=mode==0;}
+        }
+    }
+    if(best<0) return;
+    if(up) {auto front=p.translated(dx[best],dy[best]); if(upTactical(front)) tacticalWalls.insert(front);}
+    if(int(player->getDirection())!=best) g_game.turn(static_cast<Otc::Direction>(best));
+    g_game.talk(up?"exani hur up":"exani hur down");
+}
+
 Tile::Tile(const Position& position) :
     m_position(position),
     m_drawElevation(0),
@@ -55,10 +181,10 @@ void Tile::drawGround(const Point& dest, LightView* lightView)
     for (const ThingPtr& thing : m_things) {
         if (!thing->isGround() && !thing->isGroundBorder() && (g_game.getFeature(Otc::GameMapDrawGroundFirst) || !thing->isOnBottom()))
             break;
-        if (thing->isHidden())
+        if (thing->isHidden() || !tacticalShow(this, thing))
             continue;
 
-        thing->draw(dest - m_drawElevation * g_sprites.getOffsetFactor(), true, lightView);
+        tacticalDrawThing(this, thing, dest - m_drawElevation * g_sprites.getOffsetFactor(), lightView);
         m_drawElevation = std::min<uint8_t>(m_drawElevation + thing->getElevation(), Otc::MAX_ELEVATION);
     }
 }
@@ -76,10 +202,10 @@ void Tile::drawBottom(const Point& dest, LightView* lightView)
                 afterBottom = true;
             if (!thing->isGround() && !thing->isGroundBorder() && !thing->isOnBottom())
                 break;
-            if (thing->isHidden() || !afterBottom)
+            if (thing->isHidden() || !afterBottom || !tacticalShow(this, thing))
                 continue;
 
-            thing->draw(dest - m_drawElevation * g_sprites.getOffsetFactor(), true, lightView);
+            tacticalDrawThing(this, thing, dest - m_drawElevation * g_sprites.getOffsetFactor(), lightView);
             m_drawElevation = std::min<uint8_t>(m_drawElevation + thing->getElevation(), Otc::MAX_ELEVATION);
         }
     }
@@ -93,8 +219,10 @@ void Tile::drawBottom(const Point& dest, LightView* lightView)
         if (thing->isHidden())
             continue;
 
-        thing->draw(dest - m_drawElevation * g_sprites.getOffsetFactor() , true, lightView);
-        m_drawElevation = std::min<uint8_t>(m_drawElevation + thing->getElevation(), Otc::MAX_ELEVATION);
+        if (tacticalShow(this, thing)) {
+            tacticalDrawThing(this, thing, dest - m_drawElevation * g_sprites.getOffsetFactor(), lightView);
+            m_drawElevation = std::min<uint8_t>(m_drawElevation + thing->getElevation(), Otc::MAX_ELEVATION);
+        }
 
         if (thing->isLyingCorpse()) {
             redrawPreviousTopW = std::max<int>(thing->getWidth() - 1, redrawPreviousTopW);
@@ -191,9 +319,9 @@ void Tile::drawTop(const Point& dest, LightView* lightView)
 
     // top
     for (const ThingPtr& thing : m_things) {
-        if (!thing->isOnTop() || thing->isHidden())
+        if (!thing->isOnTop() || thing->isHidden() || !tacticalShow(this, thing))
             continue;
-        thing->draw(dest, true, lightView);
+        tacticalDrawThing(this, thing, dest, lightView);
     }
 }
 

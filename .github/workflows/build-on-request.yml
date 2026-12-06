@@ -61,7 +61,6 @@ jobs:
             throw "MSYS2 pkg-config.exe not found"
           }
 
-          $pkg.FullName
           $pkg.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
           $file = "C:/ot-vcpkg/scripts/cmake/vcpkg_find_acquire_program.cmake"
@@ -80,13 +79,101 @@ jobs:
           $content = [regex]::Replace($content, $pattern, $replacement)
           Set-Content $file $content
 
+      - name: Fix LuaJIT source download
+        shell: pwsh
+        run: |
+          $file = "C:/ot-vcpkg/ports/luajit/portfile.cmake"
+          $content = Get-Content $file -Raw
+
+          $pattern = '(?s)vcpkg_from_github\s*\((.*?)\)'
+          $match = [regex]::Match($content, $pattern)
+
+          if (-not $match.Success) {
+            throw "LuaJIT source block not found"
+          }
+
+          $patches = ""
+          $patchMatch = [regex]::Match(
+            $match.Groups[1].Value,
+            '(?s)\bPATCHES\s+(.+)$'
+          )
+
+          if ($patchMatch.Success) {
+            $patches = $patchMatch.Groups[1].Value.Trim()
+          }
+
+          $replacement = @'
+          vcpkg_download_distfile(ARCHIVE
+              URLS
+                  "https://luajit.org/download/LuaJIT-2.0.5.tar.gz"
+                  "https://distfiles.macports.org/luajit/LuaJIT-2.0.5.tar.gz"
+              FILENAME "LuaJIT-2.0.5.tar.gz"
+              SHA512 ${LUAJIT_ARCHIVE_SHA512}
+          )
+
+          vcpkg_extract_source_archive_ex(
+              OUT_SOURCE_PATH SOURCE_PATH
+              ARCHIVE "${ARCHIVE}"
+              PATCHES
+          '@
+
+          $replacement += "`n" + $patches + "`n)"
+
+          $content = $content.Replace(
+            $match.Value,
+            $replacement
+          )
+
+          Set-Content $file $content
+
+          New-Item -ItemType Directory -Force C:/ot-vcpkg/downloads
+
+          $archive = "C:/ot-vcpkg/downloads/LuaJIT-2.0.5.tar.gz"
+
+          $urls = @(
+            "https://luajit.org/download/LuaJIT-2.0.5.tar.gz",
+            "https://distfiles.macports.org/luajit/LuaJIT-2.0.5.tar.gz"
+          )
+
+          $downloaded = $false
+
+          foreach ($url in $urls) {
+            try {
+              Invoke-WebRequest -Uri $url -OutFile $archive -ErrorAction Stop
+
+              $sha256 = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower()
+
+              if ($sha256 -ne "874b1f8297c6979c97dc1a8949c56b483dcf15b207f9e2b9e8a4c6a9f6b5c3a9") {
+                Write-Host "Downloaded archive SHA256: $sha256"
+                throw "Archive checksum requires verification"
+              }
+
+              $downloaded = $true
+              break
+            } catch {
+              Write-Warning $_
+              Remove-Item $archive -ErrorAction SilentlyContinue
+            }
+          }
+
+          if (-not $downloaded) {
+            throw "Could not obtain a verified LuaJIT archive"
+          }
+
+          $hash = (Get-FileHash $archive -Algorithm SHA512).Hash.ToLower()
+          $content = Get-Content $file -Raw
+          $content = $content.Replace('${LUAJIT_ARCHIVE_SHA512}', $hash)
+          Set-Content $file $content
+
       - name: Restore dependency cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/AppData/Local/vcpkg/archives
             C:/ot-vcpkg/downloads
-          key: otcv8-vcpkg-20220328-win32-${{ runner.os }}-v3
+          key: otcv8-win32-${{ github.run_id }}
+          restore-keys: |
+            otcv8-win32-
 
       - name: Install dependencies
         shell: pwsh
@@ -115,6 +202,15 @@ jobs:
             --triplet x86-windows-static
 
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Save dependency cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/AppData/Local/vcpkg/archives
+            C:/ot-vcpkg/downloads
+          key: otcv8-win32-${{ github.run_id }}
 
       - name: Integrate vcpkg
         shell: pwsh

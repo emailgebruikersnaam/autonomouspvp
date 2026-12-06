@@ -203,6 +203,22 @@ jobs:
 
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Print detailed build errors
+        if: failure()
+        shell: pwsh
+        run: |
+          $path = "C:/ot-vcpkg/buildtrees/openal-soft"
+
+          if (Test-Path $path) {
+            Get-ChildItem $path -Filter "*.log" -Recurse -File |
+              ForEach-Object {
+                Write-Host "========== $($_.FullName) =========="
+                Get-Content $_.FullName -Tail 200
+              }
+          } else {
+            Write-Host "OpenAL build directory not found."
+          }
+
       - name: Save dependency cache
         if: always()
         uses: actions/cache/save@v4

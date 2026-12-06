@@ -14,6 +14,15 @@ on:
           - OpenGL
           - Both
 
+      profile:
+        description: Development (fast) or Release (optimized)
+        type: choice
+        required: true
+        default: Development
+        options:
+          - Development
+          - Release
+
 jobs:
   Windows:
     name: Build Windows Client
@@ -289,42 +298,117 @@ jobs:
         run: |
           C:/ot-vcpkg/vcpkg.exe integrate install
 
-      - name: Compile DirectX
-        if: inputs.build_mode != 'OpenGL'
-        timeout-minutes: 30
+      - name: Configure development compiler
+        if: inputs.profile == 'Development'
         shell: pwsh
         run: |
-          MSBuild vc16/otclient.sln `
-            /m `
-            /p:Configuration=DirectX `
-            /p:Platform=Win32 `
-            /p:PlatformToolset=v143 `
-            /p:BUILD_REVISION=${{ github.run_number }}
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $project = 'vc16/otclient.vcxproj'
+          $props = 'vc16/settings.props'
+          $p = Get-Content $project -Raw
+          $q = Get-Content $props -Raw
+          if (-not $p.Contains('<WholeProgramOptimization>true</WholeProgramOptimization>') -or -not $q.Contains('<LinkTimeCodeGeneration>UseLinkTimeCodeGeneration</LinkTimeCodeGeneration>')) {
+            throw 'Compiler configuration changed; review V3 settings'
+          }
+          $p = $p.Replace('<WholeProgramOptimization>PGOptimize</WholeProgramOptimization>', '<WholeProgramOptimization>false</WholeProgramOptimization>')
+          $p = $p.Replace('<WholeProgramOptimization>true</WholeProgramOptimization>', '<WholeProgramOptimization>false</WholeProgramOptimization>')
+          $q = $q.Replace('<LinkTimeCodeGeneration>UseLinkTimeCodeGeneration</LinkTimeCodeGeneration>', '<LinkTimeCodeGeneration>Default</LinkTimeCodeGeneration>')
+          Set-Content $project $p
+          Set-Content $props $q
+          Write-Host 'Development: /GL and explicit /LTCG disabled; MaxSpeed retained'
 
-      - name: Compile OpenGL
-        if: inputs.build_mode != 'DirectX'
-        timeout-minutes: 30
+      - name: Identify incremental cache environment
+        if: inputs.profile == 'Development'
+        id: build_env
         shell: pwsh
         run: |
-          MSBuild vc16/otclient.sln `
-            /m `
-            /p:Configuration=OpenGL `
-            /p:Platform=Win32 `
-            /p:PlatformToolset=v143 `
-            /p:BUILD_REVISION=${{ github.run_number }}
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $image = $env:ImageVersion
+          if (-not $image) { $image = "unknown-$env:GITHUB_RUN_ID" }
+          $projectHash = (Get-FileHash vc16/otclient.vcxproj).Hash
+          $propsHash = (Get-FileHash vc16/settings.props).Hash
+          $key = "apvp-v3-$image-$projectHash-$propsHash-${{ inputs.build_mode }}"
+          "prefix=$key" >> $env:GITHUB_OUTPUT
+
+      - name: Restore development intermediate files
+        if: inputs.profile == 'Development'
+        uses: actions/cache/restore@v4
+        with:
+          path: .apvp-build
+          key: ${{ steps.build_env.outputs.prefix }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ${{ steps.build_env.outputs.prefix }}-
+
+      - name: Validate cached inputs
+        if: inputs.profile == 'Development'
+        shell: pwsh
+        run: |
+          # Reuse objects only when the complete non-C++ source input set matches.
+          # MSBuild still decides whether dependencies and objects are up to date.
+          $manifest = '.apvp-build/inputs.json'
+          $paths = @(git ls-files -- src vc16 | Where-Object { Test-Path $_ -PathType Leaf })
+          $current = @{}
+          foreach ($path in $paths) {
+            $current[$path] = @{ hash = (Get-FileHash -LiteralPath $path).Hash; ticks = (Get-Item -LiteralPath $path).LastWriteTimeUtc.Ticks }
+          }
+          $valid = $false
+          if (Test-Path $manifest) {
+            $old = Get-Content $manifest -Raw | ConvertFrom-Json -AsHashtable
+            $valid = $old.Count -eq $current.Count
+            foreach ($path in $current.Keys) {
+              if (-not $old.ContainsKey($path)) { $valid = $false; break }
+              if ($path -notmatch '\.cpp$' -and $old[$path].hash -ne $current[$path].hash) { $valid = $false; break }
+            }
+          }
+          if ($valid) {
+            foreach ($path in $current.Keys) {
+              if ($old[$path].hash -eq $current[$path].hash) {
+                (Get-Item -LiteralPath $path).LastWriteTimeUtc = [DateTime]::new([long]$old[$path].ticks, [DateTimeKind]::Utc)
+              } else {
+                # Force changed source newer than cached objects.
+                (Get-Item -LiteralPath $path).LastWriteTimeUtc = [DateTime]::UtcNow
+              }
+              $current[$path].ticks = (Get-Item -LiteralPath $path).LastWriteTimeUtc.Ticks
+            }
+            Write-Host 'Validated cached source inputs; MSBuild will check remaining dependencies'
+          } else {
+            if (Test-Path .apvp-build) { Remove-Item .apvp-build -Recurse -Force }
+            Write-Host 'Cold build or changed non-C++ inputs; starting clean'
+          }
+          New-Item -ItemType Directory -Force .apvp-build | Out-Null
+          $current | ConvertTo-Json -Depth 4 -Compress | Set-Content $manifest
+
+      - name: Compile selected client variants
+        timeout-minutes: 60
+        shell: pwsh
+        env:
+          PROFILE: ${{ inputs.profile }}
+          BUILD_MODE: ${{ inputs.build_mode }}
+        run: |
+          $variants = @($env:BUILD_MODE)
+          if ($env:BUILD_MODE -eq 'Both') { $variants = @('DirectX', 'OpenGL') }
+          foreach ($variant in $variants) {
+            $revision = $env:GITHUB_RUN_NUMBER
+            $extra = @()
+            if ($env:PROFILE -eq 'Development') {
+              # A changing global preprocessor definition invalidates every object.
+              $revision = '0'
+              $dir = "$($env:GITHUB_WORKSPACE.Replace('\','/'))/.apvp-build/$variant/"
+              $extra += "/p:IntDir=$dir"
+            }
+            MSBuild vc16/otclient.sln /m "/p:Configuration=$variant" /p:Platform=Win32 /p:PlatformToolset=v143 "/p:BUILD_REVISION=$revision" @extra
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
       - name: Verify binaries and prepare artifact
         shell: pwsh
         env:
           BUILD_MODE: ${{ inputs.build_mode }}
+          PROFILE: ${{ inputs.profile }}
         run: |
           $files = @()
           if ($env:BUILD_MODE -ne 'OpenGL') { $files += 'otclient_dx.exe' }
           if ($env:BUILD_MODE -ne 'DirectX') { $files += 'otclient_gl.exe' }
           New-Item -ItemType Directory -Force verified-build | Out-Null
-          $manifest = @("Commit: $env:GITHUB_SHA", "Run: $env:GITHUB_RUN_ID", "Attempt: $env:GITHUB_RUN_ATTEMPT", "Mode: $env:BUILD_MODE")
+          $manifest = @("Commit: $env:GITHUB_SHA", "Run: $env:GITHUB_RUN_ID", "Attempt: $env:GITHUB_RUN_ATTEMPT", "Mode: $env:BUILD_MODE", "Profile: $env:PROFILE")
           foreach ($exe in $files) {
             if (-not (Test-Path $exe -PathType Leaf)) { throw "Missing executable: $exe" }
             $bytes = [IO.File]::ReadAllBytes((Resolve-Path $exe).Path)
@@ -338,9 +422,17 @@ jobs:
           }
           $manifest | Set-Content verified-build/build-info.txt
 
+      - name: Save development intermediate files
+        if: inputs.profile == 'Development'
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: .apvp-build
+          key: ${{ steps.build_env.outputs.prefix }}-${{ github.run_id }}-${{ github.run_attempt }}
+
       - name: Upload verified Windows executables
         uses: actions/upload-artifact@v4
         with:
-          name: AutonomousPvP-${{ inputs.build_mode }}-${{ github.sha }}-${{ github.run_attempt }}
+          name: AutonomousPvP-${{ inputs.profile }}-${{ inputs.build_mode }}-${{ github.sha }}-${{ github.run_attempt }}
           path: verified-build/
           if-no-files-found: error

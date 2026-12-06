@@ -26,6 +26,17 @@ jobs:
           cd C:/ot-vcpkg
           git checkout 3b3bd424827a1f7f4813216f6b32b6c61e386b2e
           .\bootstrap-vcpkg.bat -disableMetrics
+          Get-ChildItem C:/ot-vcpkg/scripts -Recurse -File |
+  Where-Object { $_.Extension -in ".xml", ".cmake", ".ps1" } |
+  ForEach-Object {
+    $content = Get-Content $_.FullName -Raw
+    if ($content -and $content.Contains("https://www.7-zip.org/a/7z2107-extra.7z")) {
+      $content.Replace(
+        "https://www.7-zip.org/a/7z2107-extra.7z",
+        "https://github.com/ip7z/7zip/releases/download/21.07/7z2107-extra.7z"
+      ) | Set-Content $_.FullName
+    }
+  }
 
       - name: Install dependencies
         shell: pwsh

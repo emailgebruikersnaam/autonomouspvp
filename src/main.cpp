@@ -101,6 +101,15 @@ int main(int argc, const char* argv[]) {
     LoadLibraryA("progdn32.dll");
 #endif
 
+    // AutonomousPvP branding (keep upstream compatibility settings intact).
+    g_window.setTitle("AutonomousPvP | Development Build 0.1.0");
+#ifdef WIN32
+    if (!testMode) {
+        MessageBoxA(NULL, "AutonomousPvP - Development Build 0.1.0\nCustom C++ engine loaded successfully.",
+                    "AutonomousPvP", MB_OK | MB_ICONINFORMATION);
+    }
+#endif
+
     // the run application main loop
     g_app.run();
 
